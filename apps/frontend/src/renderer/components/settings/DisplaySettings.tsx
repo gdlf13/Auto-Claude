@@ -97,7 +97,12 @@ export function DisplaySettings({ settings, onSettingsChange }: DisplaySettingsP
     onSettingsChange({ ...settings, terminalFont: newFont });
     updateStoreSettings({ terminalFont: newFont });
     // Save to backend immediately
-    await window.electronAPI.saveSettings({ terminalFont: newFont });
+    try {
+      await window.electronAPI.saveSettings({ terminalFont: newFont });
+    } catch (error) {
+      console.error('Failed to save terminal font setting:', error);
+      // TODO: Show user notification (toast) when error handling system is implemented
+    }
   };
 
   return (
@@ -136,7 +141,7 @@ export function DisplaySettings({ settings, onSettingsChange }: DisplaySettingsP
                       <span>{font.name}</span>
                       {font.hasLigatures && (
                         <span className="text-xs px-1.5 py-0.5 rounded bg-primary/10 text-primary">
-                          Ligatures
+                          {t('font.ligatures', 'Ligatures')}
                         </span>
                       )}
                     </div>

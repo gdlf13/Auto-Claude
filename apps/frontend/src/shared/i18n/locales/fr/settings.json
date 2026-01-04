@@ -188,7 +188,8 @@
   "font": {
     "label": "Police du terminal",
     "description": "Choisissez une police à chasse fixe pour le terminal et l'affichage du code",
-    "preview": "Aperçu"
+    "preview": "Aperçu",
+    "ligatures": "Ligatures"
   },
   "general": {
     "otherAgentSettings": "Autres paramètres de l'agent",

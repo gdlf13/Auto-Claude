@@ -188,7 +188,8 @@
   "font": {
     "label": "Terminal Font",
     "description": "Choose a monospace font for terminal and code display",
-    "preview": "Preview"
+    "preview": "Preview",
+    "ligatures": "Ligatures"
   },
   "general": {
     "otherAgentSettings": "Other Agent Settings",

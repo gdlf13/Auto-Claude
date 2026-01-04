@@ -1,3 +1,5 @@
+import type { TerminalFont } from '../types/settings';
+
 /**
  * Application configuration constants
  * Default settings, file paths, and project structure
@@ -15,8 +17,6 @@ export const UI_SCALE_STEP = 5;
 // ============================================
 // Terminal Font Constants
 // ============================================
-
-import type { TerminalFont } from '../types/settings';
 
 export const TERMINAL_FONT_DEFAULT: TerminalFont = 'jetbrains-mono';
 
