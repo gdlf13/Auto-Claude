@@ -19,9 +19,44 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
+
+
+class PushBranchResult(TypedDict, total=False):
+    """Result of pushing a branch to remote."""
+
+    success: bool
+    branch: str
+    remote: str
+    error: str
+
+
+class PullRequestResult(TypedDict, total=False):
+    """Result of creating a pull request."""
+
+    success: bool
+    pr_url: str | None  # None when PR was created but URL couldn't be extracted
+    already_exists: bool
+    error: str
+    message: str
+
+
+class PushAndCreatePRResult(TypedDict, total=False):
+    """Result of push_and_create_pr operation."""
+
+    success: bool
+    pushed: bool
+    remote: str
+    branch: str
+    pr_url: str | None  # None when PR was created but URL couldn't be extracted
+    already_exists: bool
+    error: str
+    message: str
+
 
 from core.git_executable import run_git
 
@@ -56,6 +91,11 @@ class WorktreeManager:
     Each spec gets its own worktree in .auto-claude/worktrees/tasks/{spec-name}/ with
     a corresponding branch auto-claude/{spec-name}.
     """
+
+    # Timeout constants for subprocess operations
+    GIT_PUSH_TIMEOUT = 120  # 2 minutes for git push (network operations)
+    GH_CLI_TIMEOUT = 60  # 1 minute for gh CLI commands
+    GH_QUERY_TIMEOUT = 30  # 30 seconds for gh CLI queries
 
     def __init__(self, project_dir: Path, base_branch: str | None = None):
         self.project_dir = project_dir
@@ -194,7 +234,7 @@ class WorktreeManager:
 
     def get_worktree_path(self, spec_name: str) -> Path:
         """Get the worktree path for a spec (checks new and legacy locations)."""
-        # New path first
+        # New path first (.auto-claude/worktrees/tasks/)
         new_path = self.worktrees_dir / spec_name
         if new_path.exists():
             return new_path
@@ -683,6 +723,368 @@ class WorktreeManager:
                 cwd = worktree_path
         result = self._run_git(["status", "--porcelain"], cwd=cwd)
         return bool(result.stdout.strip())
+
+    # ==================== PR Creation Methods ====================
+
+    def push_branch(self, spec_name: str, force: bool = False) -> PushBranchResult:
+        """
+        Push a spec's branch to the remote origin with retry logic.
+
+        Args:
+            spec_name: The spec folder name
+            force: Whether to force push (use with caution)
+
+        Returns:
+            PushBranchResult with keys:
+                - success: bool
+                - branch: str (branch name)
+                - remote: str (if successful)
+                - error: str (if failed)
+        """
+        info = self.get_worktree_info(spec_name)
+        if not info:
+            return PushBranchResult(
+                success=False,
+                error=f"No worktree found for spec: {spec_name}",
+            )
+
+        # Push the branch to origin
+        push_args = ["push", "-u", "origin", info.branch]
+        if force:
+            push_args.insert(1, "--force")
+
+        max_retries = 3
+        last_error = ""
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                result = subprocess.run(
+                    ["git"] + push_args,
+                    cwd=info.path,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.GIT_PUSH_TIMEOUT,
+                )
+
+                if result.returncode == 0:
+                    return PushBranchResult(
+                        success=True,
+                        branch=info.branch,
+                        remote="origin",
+                    )
+
+                # Check if error is retryable (network/connection issues)
+                stderr_lower = result.stderr.lower()
+                is_retryable = any(
+                    term in stderr_lower
+                    for term in ["connection", "network", "timeout", "reset", "refused"]
+                )
+
+                if attempt < max_retries and is_retryable:
+                    backoff = 2 ** (attempt - 1)
+                    time.sleep(backoff)
+                    continue
+
+                last_error = result.stderr
+                break
+
+            except subprocess.TimeoutExpired:
+                if attempt < max_retries:
+                    backoff = 2 ** (attempt - 1)
+                    time.sleep(backoff)
+                    continue
+                return PushBranchResult(
+                    success=False,
+                    branch=info.branch,
+                    error=f"Push timed out after {max_retries} attempts.",
+                )
+
+        return PushBranchResult(
+            success=False,
+            branch=info.branch,
+            error=f"Failed to push branch: {last_error}",
+        )
+
+    def create_pull_request(
+        self,
+        spec_name: str,
+        target_branch: str | None = None,
+        title: str | None = None,
+        draft: bool = False,
+    ) -> PullRequestResult:
+        """
+        Create a GitHub pull request for a spec's branch using gh CLI with retry logic.
+
+        Args:
+            spec_name: The spec folder name
+            target_branch: Target branch for PR (defaults to base_branch)
+            title: PR title (defaults to spec name)
+            draft: Whether to create as draft PR
+
+        Returns:
+            PullRequestResult with keys:
+                - success: bool
+                - pr_url: str (if created)
+                - already_exists: bool (if PR already exists)
+                - error: str (if failed)
+        """
+        info = self.get_worktree_info(spec_name)
+        if not info:
+            return PullRequestResult(
+                success=False,
+                error=f"No worktree found for spec: {spec_name}",
+            )
+
+        target = target_branch or self.base_branch
+        pr_title = title or f"auto-claude: {spec_name}"
+
+        # Get PR body from spec.md if available
+        pr_body = self._extract_spec_summary(spec_name)
+
+        # Build gh pr create command
+        gh_args = [
+            "gh",
+            "pr",
+            "create",
+            "--base",
+            target,
+            "--head",
+            info.branch,
+            "--title",
+            pr_title,
+            "--body",
+            pr_body,
+        ]
+        if draft:
+            gh_args.append("--draft")
+
+        max_retries = 3
+        last_error = ""
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                result = subprocess.run(
+                    gh_args,
+                    cwd=info.path,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.GH_CLI_TIMEOUT,
+                )
+
+                # Check for "already exists" case (not an error, no retry needed)
+                if result.returncode != 0 and "already exists" in result.stderr.lower():
+                    existing_url = self._get_existing_pr_url(spec_name, target)
+                    result_dict = PullRequestResult(
+                        success=True,
+                        pr_url=existing_url,
+                        already_exists=True,
+                    )
+                    if existing_url is None:
+                        result_dict["message"] = (
+                            "PR already exists but URL could not be retrieved"
+                        )
+                    return result_dict
+
+                if result.returncode == 0:
+                    # Extract PR URL from output
+                    pr_url = result.stdout.strip()
+                    if not pr_url.startswith("http"):
+                        # Try to find URL in output
+                        match = re.search(
+                            r"https://github\.com/[^\s]+/pull/\d+", result.stdout
+                        )
+                        if match:
+                            pr_url = match.group(0)
+                        else:
+                            # Invalid output - no valid URL found
+                            pr_url = None
+
+                    return PullRequestResult(
+                        success=True,
+                        pr_url=pr_url,
+                        already_exists=False,
+                    )
+
+                # Check if error is retryable (network/connection issues)
+                stderr_lower = result.stderr.lower()
+                is_retryable = any(
+                    term in stderr_lower
+                    for term in [
+                        "connection",
+                        "network",
+                        "timeout",
+                        "reset",
+                        "refused",
+                        "http",
+                    ]
+                )
+
+                if attempt < max_retries and is_retryable:
+                    backoff = 2 ** (attempt - 1)
+                    time.sleep(backoff)
+                    continue
+
+                last_error = result.stderr
+                break
+
+            except subprocess.TimeoutExpired:
+                if attempt < max_retries:
+                    backoff = 2 ** (attempt - 1)
+                    time.sleep(backoff)
+                    continue
+                return PullRequestResult(
+                    success=False,
+                    error=f"PR creation timed out after {max_retries} attempts.",
+                )
+            except FileNotFoundError:
+                # gh CLI not installed - not retryable
+                return PullRequestResult(
+                    success=False,
+                    error="gh CLI not found. Install from https://cli.github.com/",
+                )
+
+        return PullRequestResult(
+            success=False,
+            error=f"Failed to create PR: {last_error}",
+        )
+
+    def _extract_spec_summary(self, spec_name: str) -> str:
+        """Extract a summary from spec.md for PR body."""
+        worktree_path = self.get_worktree_path(spec_name)
+        spec_path = worktree_path / ".auto-claude" / "specs" / spec_name / "spec.md"
+
+        if not spec_path.exists():
+            # Try project spec path
+            spec_path = (
+                self.project_dir / ".auto-claude" / "specs" / spec_name / "spec.md"
+            )
+
+        if not spec_path.exists():
+            return "Auto-generated PR from Auto-Claude build."
+
+        try:
+            content = spec_path.read_text(encoding="utf-8")
+            # Extract first few paragraphs (skip title, get overview)
+            lines = content.split("\n")
+            summary_lines = []
+            in_content = False
+
+            for line in lines:
+                # Skip title headers
+                if line.startswith("# "):
+                    continue
+                # Start capturing after first content line
+                if line.strip() and not line.startswith("#"):
+                    in_content = True
+                if in_content:
+                    if line.startswith("## ") and summary_lines:
+                        break  # Stop at next section
+                    summary_lines.append(line)
+                    if len(summary_lines) >= 10:  # Limit to ~10 lines
+                        break
+
+            summary = "\n".join(summary_lines).strip()
+            if summary:
+                return summary
+        except (OSError, UnicodeDecodeError) as e:
+            # Silently fall back to default - file read errors shouldn't block PR creation
+            from debug import debug_warning
+
+            debug_warning(
+                "worktree", f"Could not extract spec summary for PR body: {e}"
+            )
+
+        return "Auto-generated PR from Auto-Claude build."
+
+    def _get_existing_pr_url(self, spec_name: str, target_branch: str) -> str | None:
+        """Get the URL of an existing PR for this branch."""
+        info = self.get_worktree_info(spec_name)
+        if not info:
+            return None
+
+        try:
+            result = subprocess.run(
+                ["gh", "pr", "view", info.branch, "--json", "url", "--jq", ".url"],
+                cwd=info.path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.GH_QUERY_TIMEOUT,
+            )
+            if result.returncode == 0:
+                return result.stdout.strip()
+        except (
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            subprocess.SubprocessError,
+        ) as e:
+            # Silently ignore errors when fetching existing PR URL - this is a best-effort
+            # lookup that may fail due to network issues, missing gh CLI, or auth problems.
+            # Returning None allows the caller to handle missing URLs gracefully.
+            from debug import debug_warning
+
+            debug_warning("worktree", f"Could not get existing PR URL: {e}")
+
+        return None
+
+    def push_and_create_pr(
+        self,
+        spec_name: str,
+        target_branch: str | None = None,
+        title: str | None = None,
+        draft: bool = False,
+        force_push: bool = False,
+    ) -> PushAndCreatePRResult:
+        """
+        Push branch and create a pull request in one operation.
+
+        Args:
+            spec_name: The spec folder name
+            target_branch: Target branch for PR (defaults to base_branch)
+            title: PR title (defaults to spec name)
+            draft: Whether to create as draft PR
+            force_push: Whether to force push the branch
+
+        Returns:
+            PushAndCreatePRResult with keys:
+                - success: bool
+                - pr_url: str (if created)
+                - pushed: bool (if push succeeded)
+                - already_exists: bool (if PR already exists)
+                - error: str (if failed)
+        """
+        # Step 1: Push the branch
+        push_result = self.push_branch(spec_name, force=force_push)
+        if not push_result.get("success"):
+            return PushAndCreatePRResult(
+                success=False,
+                pushed=False,
+                error=push_result.get("error", "Push failed"),
+            )
+
+        # Step 2: Create the PR
+        pr_result = self.create_pull_request(
+            spec_name=spec_name,
+            target_branch=target_branch,
+            title=title,
+            draft=draft,
+        )
+
+        # Combine results
+        return PushAndCreatePRResult(
+            success=pr_result.get("success", False),
+            pushed=True,
+            remote=push_result.get("remote"),
+            branch=push_result.get("branch"),
+            pr_url=pr_result.get("pr_url"),
+            already_exists=pr_result.get("already_exists", False),
+            error=pr_result.get("error"),
+        )
 
     # ==================== Worktree Cleanup Methods ====================
 
